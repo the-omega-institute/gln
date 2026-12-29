@@ -15,8 +15,8 @@ jobs:
     timeout-minutes: 35
     env:
       CHRONO_WORKTREE_TIMER: "off"
-      CANDIDATE: 473904b009e2c9a308a1acaa996e296bc81d98e7
-      BASE: 30d8579c164872e1ff886367553f492ef679ac93
+      CANDIDATE: 1ee36dcc2bbfb4f5291a434b9bbc39f83551a444
+      BASE: 1ee36dcc2bbfb4f5291a434b9bbc39f83551a444
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -35,7 +35,7 @@ jobs:
           git merge-base --is-ancestor HEAD "$CANDIDATE"
           mise trust
           mise run harness-setup
-          mise exec -- chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name check-gln-harness --path "$RUNNER_TEMP/gln-check"
+          mise exec -- chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name check-gln-harness --path "$RUNNER_TEMP/gln-check" > "$RUNNER_TEMP/gln-start.json"
           cd "$RUNNER_TEMP/gln-check"
           test "$(git rev-parse HEAD)" = "$BASE"
           git merge --ff-only "$CANDIDATE"
@@ -52,7 +52,10 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: gln-developer-check
-          path: ${{ runner.temp }}/gln-check/.chrono-harness/state/collection/
+          path: |
+            ${{ runner.temp }}/gln-start.json
+            ${{ runner.temp }}/gln-check/.chrono-harness/state/run-*.json
+            ${{ runner.temp }}/gln-check/.chrono-harness/state/collection/
           if-no-files-found: warn
           include-hidden-files: true
           retention-days: 1
