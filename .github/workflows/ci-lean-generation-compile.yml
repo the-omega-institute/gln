@@ -63,7 +63,7 @@ jobs:
     timeout-minutes: 360
     runs-on: ubuntu-24.04
     env:
-      CACHE_COMMIT: 0fa6f2f384cb32dffc1df052b939aee865f62070
+      CACHE_COMMIT: c6b76ce4572d8c925504ac13a05a7fe113e092eb
       LEAN_CACHE_ACTION_PATH: ${{ github.workspace }}/cache-action
       INPUT_KIND: compiler
       FULL_BUILD: '1'
