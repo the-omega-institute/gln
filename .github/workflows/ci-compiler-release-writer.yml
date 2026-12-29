@@ -18,7 +18,7 @@ defaults:
   run:
     shell: sh
 env:
-  CACHE_COMMIT: 0fa6f2f384cb32dffc1df052b939aee865f62070
+  CACHE_COMMIT: c6b76ce4572d8c925504ac13a05a7fe113e092eb
   INPUT_KIND: ${{ inputs.kind }}
   LEAN_CACHE_ACTION_PATH: ${{ github.workspace }}/cache-action
   STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS: '21600'
@@ -149,6 +149,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           STRATALINT_CACHE_WRITES: 'true'
+          LEAN_MODULE_ACTIONS_CACHE: '1'
           SHARD_MIB: ${{ inputs.shard_mib }}
           LEAN_COMPILER_WORKERS: ${{ vars.LEAN_COMPILER_WORKERS }}
         run: |
