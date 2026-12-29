@@ -1,0 +1,67 @@
+name: gln native Lake baseline
+on:
+  push:
+    branches: [integration/lean-cache-baseline]
+    paths: [.github/workflows/lean-cache-baseline.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: sh
+
+jobs:
+  baseline:
+    if: github.repository == 'the-omega-institute/gln'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 9924a353b78b2920c20fdf585ae0e302d6206451
+          persist-credentials: false
+      - name: Record source, targets and lock
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          git ls-files -- '*.lean' | wc -l
+          cat lean-toolchain
+          head -8 lakefile.toml
+          tail -50 lakefile.toml
+          sha256sum lean-toolchain lakefile.toml lake-manifest.json
+          test ! -d .lake/build
+          df -h .
+      - name: Install pinned elan
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+          tar -xzf elan.tar.gz elan-init
+          ./elan-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Select project toolchain and fetch upstream artifacts
+        run: |
+          lean --version
+          lake --version
+          lake exe cache get Mathlib.Algebra.Order.BigOperators.GroupWithZero.Finset Mathlib.Order.WithBot Mathlib.Tactic.Convert Mathlib.Tactic.NormNum.Core Mathlib.MeasureTheory.Measure.GiryMonad Mathlib.MeasureTheory.Measure.Real Mathlib.MeasureTheory.Function.AbsolutelyContinuous
+          git -C .lake/packages/mathlib rev-parse HEAD
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = d13f23b723b8a846827a245b89c10fc7d3f11612
+          df -h .
+      - name: Compile gln modules and local imports
+        run: |
+          test ! -d .lake/build/lib/lean/ForMathlib
+          time lake build +ForMathlib.BasicLemmas:olean +ForMathlib.DiracLemmas:olean +ForMathlib.AbsolutelyContinuousLemmas:olean
+          cd .lake/build/lib/lean/ForMathlib
+          sha256sum BasicLemmas.olean Compatibility02/Tactics.olean WithTopLemmas.olean DiracLemmas.olean AbsolutelyContinuousLemmas.olean > "$RUNNER_TEMP/gln.sha256"
+          cat "$RUNNER_TEMP/gln.sha256"
+          ls -l *.trace Compatibility02/*.trace
+      - name: Require up-to-date targets without rebuilding
+        run: |
+          time lake --no-build build +ForMathlib.BasicLemmas:olean +ForMathlib.DiracLemmas:olean +ForMathlib.AbsolutelyContinuousLemmas:olean
+          git diff --exit-code HEAD -- lean-toolchain lakefile.toml lake-manifest.json
+          du -sh .lake/build
+          cd .lake/build/lib/lean/ForMathlib
+          sha256sum --check "$RUNNER_TEMP/gln.sha256"
+      - name: Record available disk
+        if: always()
+        run: df -h .
