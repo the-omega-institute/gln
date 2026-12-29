@@ -204,7 +204,7 @@ jobs:
           COMPILER_BUNDLE: ${{ inputs.bundle }}
           GH_TOKEN: ${{ github.token }}
           STRATALINT_CACHE_WRITES: 'true'
-          LEAN_NUM_THREADS: '1'
+          LEAN_NUM_THREADS: ${{ vars.LEAN_NUM_THREADS || '1' }}
         run: 'time "$PUBLISHER" compiler-assigned'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
