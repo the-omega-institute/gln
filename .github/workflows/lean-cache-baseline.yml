@@ -1,4 +1,4 @@
-name: gln native Lake baseline
+name: gln native Lake on harness candidate
 on:
   push:
     branches: [integration/lean-cache-baseline]
@@ -19,17 +19,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 9924a353b78b2920c20fdf585ae0e302d6206451
+          ref: d848e6b1426caf49a3f3a4d228e733678d271933
           persist-credentials: false
       - name: Record source, targets and lock
         run: |
           git rev-parse HEAD 'HEAD^{tree}'
           git ls-files -- '*.lean' | wc -l
+          git ls-files | wc -l
+          jq -r '.files[].path, (.reserved_files[] | .selector.directory + "/**/*" + .selector.suffix)' .chrono-harness/FILEMAP.json | wc -l
           cat lean-toolchain
           head -8 lakefile.toml
           tail -50 lakefile.toml
           sha256sum lean-toolchain lakefile.toml lake-manifest.json
           test ! -d .lake/build
+          git check-ignore -v .lake/build/lib/lean/ForMathlib/BasicLemmas.olean
           df -h .
       - name: Install pinned elan
         working-directory: ${{ runner.temp }}
