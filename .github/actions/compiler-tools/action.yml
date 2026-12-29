@@ -1,0 +1,232 @@
+name: Prepare compiler tools
+description: Reuse the main-bound publisher, Lean distribution and locked upstream packages
+inputs:
+  source:
+    description: Pinned gln checkout when Lean is required
+    default: ''
+  packages:
+    description: Full upstream packages for units, selected imports for verification, or none
+    default: none
+  seed:
+    description: Allow this protected preparation job to populate missing entries
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    # Obtain this action from the workflow revision even when compiling an older source.
+    - name: Identify the protected tool inputs
+      id: keys
+      shell: sh
+      env:
+        SOURCE: ${{ inputs.source }}
+        PLATFORM: ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}
+      run: |
+        set -eu
+        test "$GITHUB_REPOSITORY" = the-omega-institute/gln
+        test "$GITHUB_REF" = refs/heads/main
+        test "$GITHUB_REF_PROTECTED" = true
+        test "$PLATFORM" = ubuntu-24.04-Linux-X64
+        echo "publisher=gln-main-$PLATFORM-rust-1.95.0-$CACHE_COMMIT" >> "$GITHUB_OUTPUT"
+        if [ -n "$SOURCE" ]; then
+          cd gln
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test -s lean-toolchain
+          test -s lake-manifest.json
+          test -s lakefile.toml
+          if [ "$(cat lean-toolchain)" = leanprover/lean4:v4.34.1 ]; then
+            echo "lean=elan-4.5.0-$PLATFORM-lean-4.34.1" >> "$GITHUB_OUTPUT"
+          fi
+          lock=$(git rev-parse HEAD:lean-toolchain HEAD:lake-manifest.json HEAD:lakefile.toml)
+          echo "packages=lake-packages-$PLATFORM-$(printf '%s' "$lock" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        fi
+
+    # Linux x64 binaries from the protected builds in gln runs 52615905118 and 52619070275.
+    # A new pin builds from source until it has its own independently observed digests.
+    - name: Restore the two bound tools
+      id: tools
+      if: env.CACHE_COMMIT == 'c6b76ce4572d8c925504ac13a05a7fe113e092eb'
+      uses: actions/cache/restore@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.publisher }}
+        path: |
+          tool-cache/trureturing-compiler-publication
+          tool-cache/compiler-release-coordinator
+    - name: Authenticate both tools before use
+      id: checked
+      shell: sh
+      env:
+        HIT: ${{ steps.tools.outputs.cache-hit }}
+      run: |
+        set -eu
+        cat > "$RUNNER_TEMP/compiler.sha256" <<'SUMS'
+        8cbfd2be1849ac77874b537f6f83f33f577928ec9ab13c8fdda39d7f0ba093ec  trureturing-compiler-publication
+        f5e641224be84773bb5c22b390e3917caa50d98b4518b4c32796a82c4c44a177  compiler-release-coordinator
+        SUMS
+        if [ "$HIT" = true ] && (cd tool-cache && sha256sum -c "$RUNNER_TEMP/compiler.sha256"); then
+          install -d "$RUNNER_TEMP/target/release"
+          install -m 0555 tool-cache/trureturing-compiler-publication tool-cache/compiler-release-coordinator "$RUNNER_TEMP/target/release/"
+          echo ready=true >> "$GITHUB_OUTPUT"
+        else
+          rm -rf tool-cache
+        fi
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      if: steps.checked.outputs.ready != 'true'
+      with:
+        repository: the-omega-institute/lean-build-cache
+        ref: ${{ env.CACHE_COMMIT }}
+        path: cache
+        persist-credentials: false
+    - name: Build the pinned compiler cache from its lockfile
+      if: steps.checked.outputs.ready != 'true'
+      working-directory: cache/compiler-cache
+      shell: sh
+      env:
+        LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+        LEAN_CACHE_BRANCH: main
+      run: |
+        test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+        rustc --version
+        cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
+    - name: Select the publisher and its adjacent coordinator
+      id: binaries
+      shell: sh
+      working-directory: ${{ runner.temp }}/target/release
+      env:
+        SEED: ${{ inputs.seed }}
+        HIT: ${{ steps.tools.outputs.cache-hit }}
+      run: |
+        set -eu
+        sha256sum trureturing-compiler-publication compiler-release-coordinator
+        echo "PUBLISHER=$PWD/trureturing-compiler-publication" >> "$GITHUB_ENV"
+        if [ "$SEED" = true ] && [ "$HIT" != true ] && sha256sum -c "$RUNNER_TEMP/compiler.sha256"; then
+          mkdir "$GITHUB_WORKSPACE/tool-cache"
+          cp trureturing-compiler-publication compiler-release-coordinator "$GITHUB_WORKSPACE/tool-cache/"
+          echo save=true >> "$GITHUB_OUTPUT"
+        fi
+    - name: Save only the two verified tools
+      if: steps.binaries.outputs.save == 'true' && steps.tools.outcome == 'success'
+      uses: actions/cache/save@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.publisher }}
+        path: |
+          tool-cache/trureturing-compiler-publication
+          tool-cache/compiler-release-coordinator
+
+    - name: Install pinned elan
+      if: inputs.source != ''
+      working-directory: ${{ runner.temp }}
+      shell: sh
+      run: |
+        curl --fail --location --silent --show-error -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+        echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+        tar -xzf elan.tar.gz elan-init
+        ./elan-init -y --no-modify-path --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+    - name: Restore the official Lean archive
+      id: lean
+      if: steps.keys.outputs.lean != ''
+      uses: actions/cache/restore@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.lean }}
+        path: lean-4.34.1-linux.tar.zst
+    - name: Verify the distribution before extracting it
+      if: steps.keys.outputs.lean != ''
+      id: distribution
+      shell: sh
+      env:
+        HIT: ${{ steps.lean.outputs.cache-hit }}
+        SEED: ${{ inputs.seed }}
+      run: |
+        set -eu
+        archive=lean-4.34.1-linux.tar.zst
+        digest=47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4
+        if [ "$HIT" != true ] || ! echo "$digest  $archive" | sha256sum -c -; then
+          rm -f "$archive"
+          # Ordinary readers fall back to elan. Only the seed needs a copy to save.
+          if [ "$SEED" != true ]; then exit 0; fi
+          if ! curl -fsSL "https://github.com/leanprover/lean4/releases/download/v4.34.1/$archive" -o "$archive"; then
+            echo '::warning::Could not retrieve the archive for caching. Using the elan installer.'
+            exit 0
+          fi
+          echo "$digest  $archive" | sha256sum -c -
+        fi
+        dest="$HOME/.elan/toolchains/leanprover--lean4---v4.34.1"
+        mkdir -p "$dest"
+        tar --zstd -xf "$archive" --strip-components=1 -C "$dest"
+        echo verified=true >> "$GITHUB_OUTPUT"
+    - name: Load the pinned Lean toolchain
+      if: inputs.source != ''
+      working-directory: gln
+      shell: sh
+      run: |
+        lean --version
+        lake --version
+        mkdir -p .lake
+    - name: Save the verified Lean distribution
+      if: inputs.seed == 'true' && steps.distribution.outputs.verified == 'true' && steps.lean.outputs.cache-hit != 'true'
+      uses: actions/cache/save@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.lean }}
+        path: lean-4.34.1-linux.tar.zst
+
+    - name: Restore only locked upstream packages
+      if: inputs.packages != 'none'
+      id: packages
+      uses: actions/cache/restore@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.packages }}
+        path: gln/.lake/packages
+    - name: Prepare the upstream packages from the gln lockfile
+      if: inputs.packages != 'none'
+      id: upstream
+      working-directory: gln
+      shell: sh
+      env:
+        HIT: ${{ steps.packages.outputs.cache-hit }}
+        MODE: ${{ inputs.packages }}
+        SEED: ${{ inputs.seed }}
+      run: |
+        set -eu
+        jq -er 'select(any(.packages[]; .name == "mathlib" and .type == "git"))
+          | .packages[] | select(.type == "git") | [.name, .rev] | @tsv' lake-manifest.json > "$RUNNER_TEMP/revisions"
+        locked() {
+          while read -r name rev; do
+            test "$(git -C ".lake/packages/$name" rev-parse HEAD)" = "$rev" || return 1
+          done < "$RUNNER_TEMP/revisions"
+        }
+        ready() {
+          lake --no-cache --no-build build @mathlib/+Mathlib:olean
+        }
+        if [ "$HIT" = true ] && locked && ready; then
+          echo 'Using the locked upstream packages without compiling.'
+        else
+          rm -rf .lake/packages
+          if [ "$MODE" = verify ]; then
+            lake exe cache get Mathlib.Algebra.Order.BigOperators.GroupWithZero.Finset Mathlib.Order.WithBot Mathlib.Tactic.Convert Mathlib.Tactic.NormNum.Core Mathlib.MeasureTheory.Measure.GiryMonad Mathlib.MeasureTheory.Measure.Real
+          else
+            lake exe cache get
+          fi
+          locked
+          if [ "$MODE" = units ] && [ "$SEED" = true ] && [ "$HIT" != true ]; then
+            if ready; then
+              echo save=true >> "$GITHUB_OUTPUT"
+            else
+              echo '::warning::Full dependency check failed. Leaving the cache empty for a later batch.'
+            fi
+          fi
+        fi
+        git diff --exit-code HEAD -- lean-toolchain lakefile.toml lake-manifest.json
+        df -h .
+    - name: Save complete upstream packages before building any gln units
+      if: steps.upstream.outputs.save == 'true'
+      uses: actions/cache/save@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.packages }}
+        path: gln/.lake/packages

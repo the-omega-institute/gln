@@ -129,47 +129,20 @@ jobs:
           ref: ${{ inputs.source }}
           path: gln
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Check out tool preparation from the protected workflow revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: the-omega-institute/lean-build-cache
-          ref: ${{ env.CACHE_COMMIT }}
-          path: cache
+          ref: ${{ github.workflow_sha }}
+          path: workflow-tools
+          filter: blob:none
+          sparse-checkout: /.github/actions/compiler-tools/
+          sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Build the pinned compiler cache from its lockfile
-        working-directory: cache/compiler-cache
-        env:
-          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
-          LEAN_CACHE_BRANCH: main
-        run: |
-          git rev-parse HEAD
-          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
-          rustc --version
-          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
-          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
-          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/target/release/compiler-release-coordinator"
-      - name: Install pinned elan
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl --fail --location --silent --show-error -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
-          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
-          tar -xzf elan.tar.gz elan-init
-          ./elan-init -y --no-modify-path --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Load the pinned Lean toolchain
-        working-directory: gln
-        run: |
-          test "$(git rev-parse HEAD)" = "$COMPILER_SOURCE"
-          lean --version
-          lake --version
-          mkdir -p .lake
-      - name: Prepare the upstream packages from the gln lockfile
-        if: steps.assignment.outputs.assemble_only != 'true'
-        working-directory: gln
-        run: |
-          lake exe cache get
-          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = "$(jq -er '.packages[] | select(.name == "mathlib") | .rev' lake-manifest.json)"
-          git diff --exit-code HEAD -- lean-toolchain lakefile.toml lake-manifest.json
-          df -h .
+      - uses: ./workflow-tools/.github/actions/compiler-tools
+        with:
+          source: ${{ inputs.source }}
+          packages: ${{ steps.assignment.outputs.assemble_only == 'true' && 'none' || 'units' }}
+          seed: ${{ strategy.job-index == 0 }}
       - name: Install the shard asset stager
         if: steps.assignment.outputs.assemble_only == 'true'
         run: |
