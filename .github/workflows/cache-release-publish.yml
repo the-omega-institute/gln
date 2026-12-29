@@ -16,7 +16,7 @@ jobs:
     env:
       INPUT_KIND: compiler
       SHARD_MIB: '256'
-      CACHE_COMMIT: 'ff5eddadfdd585ff01ebae7dc3acc8ccdc9414a7'
+      CACHE_COMMIT: '94541337219722a0d60839fcfafa48ae45368853'
       SOURCE: '1ee36dcc2bbfb4f5291a434b9bbc39f83551a444'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -31,13 +31,16 @@ jobs:
           path: cache
           persist-credentials: false
       - name: Build the transferred publication binary with its lock
-        working-directory: cache
+        working-directory: cache/compiler-cache
+        env:
+          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+          LEAN_CACHE_BRANCH: main
         id: binary
         run: |
           git rev-parse HEAD
           test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
           rustc --version
-          cargo build --release --locked --manifest-path compiler-cache/Cargo.toml --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication
           echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
           sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication"
       - name: Install pinned elan
@@ -69,11 +72,20 @@ jobs:
         run: |
           "$PUBLISHER" compiler-source-keys ForMathlib.BasicLemmas ForMathlib.DiracLemmas ForMathlib.AbsolutelyContinuousLemmas > "$RUNNER_TEMP/keys.json"
           jq '{environment,targets}' "$RUNNER_TEMP/keys.json"
-      - name: Call plan-compiler-checkout without publisher credentials
+      - name: Require a refusal on the unprotected trial branch
         if: ${{ !cancelled() && steps.binary.outcome == 'success' }}
         working-directory: gln
         run: |
-          "$PUBLISHER" plan-compiler-checkout
+          if "$PUBLISHER" plan-compiler-checkout 2>"$RUNNER_TEMP/plan.stderr"; then exit 1; else status=$?; fi
+          cat "$RUNNER_TEMP/plan.stderr"
+          test "$status" = 1
+          grep -Fx 'compiler checkout: shared cache writes require the protected main Release publisher' "$RUNNER_TEMP/plan.stderr"
+          test ! -e "$RUNNER_TEMP/module-plan.json"
+      - name: Read the default Lake roots with the same publisher
+        working-directory: gln
+        run: |
+          time "$PUBLISHER" compiler-source-graph > "$RUNNER_TEMP/defaults.json"
+          jq '{roots,modules:(.modules|length),reachable:(.graph|length)}' "$RUNNER_TEMP/defaults.json"
       - name: Keep the original files and disk readings
         if: always()
         working-directory: gln
@@ -87,6 +99,8 @@ jobs:
           path: |
             ${{ runner.temp }}/keys.json
             ${{ runner.temp }}/graph.json
+            ${{ runner.temp }}/plan.stderr
+            ${{ runner.temp }}/defaults.json
             ${{ runner.temp }}/module-plan.json
           if-no-files-found: warn
           retention-days: 3
