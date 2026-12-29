@@ -1,4 +1,4 @@
-name: Prepare gln Chrono Harness adoption
+name: Check the gln developer entry
 on:
   push:
     branches: [integration/generate-gln-harness]
@@ -9,68 +9,50 @@ defaults:
   run:
     shell: sh
 jobs:
-  render:
+  developer:
     runs-on: ubuntu-24.04
     if: github.repository == 'the-omega-institute/gln'
-    timeout-minutes: 20
+    timeout-minutes: 35
+    env:
+      CHRONO_WORKTREE_TIMER: "off"
+      CANDIDATE: 473904b009e2c9a308a1acaa996e296bc81d98e7
+      BASE: 30d8579c164872e1ff886367553f492ef679ac93
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 9924a353b78b2920c20fdf585ae0e302d6206451
+          ref: main
+          fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9
-        with:
-          enable-cache: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db
         with:
           install: false
           cache: false
-      - name: Generate from the existing-project source of chrono-harness-template
-        run: |
-          git ls-files -- ':!*.lean'
-          test "$(git ls-remote https://github.com/chrono-harness/chrono-harness-copier.git refs/tags/v0.2.10 | cut -f1)" = 84e90d7f11058c220eb311bc27f02ed5e842e87a
-          uvx --from copier==9.19.1 copier copy --defaults --vcs-ref v0.2.10 \
-            -d language=zh-CN -d repository=the-omega-institute/gln -d dev_branch=main \
-            -d rust_contracts=true -d generate_check=true -d check_command='chrono-harness check' \
-            -d required_check=check -d dependabot_auto_merge=false -d manage_roadmap=false \
-            -d project_guide='本仓是 constantterm/gln 的组织 fork。PR 以 the-omega-institute/gln 的 main 为目标。按 lean-toolchain 和 lake-manifest.json 保留原锁，使用 lake build 编译 lakefile.toml 中的 Top 至 Top8。Chrono Harness 检查安装与 Rust 契约，Lean 编译结果单独核对。Lean 文件由根 FILEMAP 中的显式目录和后缀在固定提交上展开，新目录需单独登记。' \
-            gh:chrono-harness/chrono-harness-copier .
-          cat .chrono-harness/template-answers.yml
-          git diff --exit-code HEAD
-      - name: Register existing sources on the fixed tree
-        run: |
-          jq '
-            def row: {owner:"host",surface:"product",cost:"unmeasured",edges:[],verification:{role:"data",roots:[]}};
-            .files += (["README.md","LICENSE","comparator.json","lakefile.toml","lake-manifest.json","lean-toolchain","Challenge.lean"] | map(. as $p | row + {path:$p,surface:(if $p=="README.md" or $p=="LICENSE" then "documentation" else "product" end)}))
-            | .reserved_files = (["AbcConjecture","AbelianVarieties","AlgebraicGeometry","AnabelianGeometry","ArtinConjecture","AutomorphicForms","ForMathlib","Functoriality","GaussianModel","Motives","PCurvature","PadicHodgeTheory","Reciprocity","Results","ZilberPink"] | map(. as $d | row + {selector:{directory:$d,suffix:".lean"}}))
-          ' .chrono-harness/FILEMAP.json > "$RUNNER_TEMP/map.json"
-          mv "$RUNNER_TEMP/map.json" .chrono-harness/FILEMAP.json
-          jq '(.scripts[].actions[] | select(.operation=="validate.rust-contracts").argv) += ["--candidate","{candidate}"]' .chrono-harness/projects.json > "$RUNNER_TEMP/projects.json"
-          mv "$RUNNER_TEMP/projects.json" .chrono-harness/projects.json
-          cat .chrono-harness/projects.json
-      - name: Install the host
+      - name: Prepare registered integration checkout at the actual main
         env:
           GH_TOKEN: ${{ github.token }}
-          CHRONO_WORKTREE_TIMER: "off"
         run: |
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git merge-base --is-ancestor HEAD "$CANDIDATE"
           mise trust
           mise run harness-setup
-      - name: Prepare a reviewable additions-only tree
-        run: |
+          mise exec -- chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name check-gln-harness --path "$RUNNER_TEMP/gln-check"
+          cd "$RUNNER_TEMP/gln-check"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git merge --ff-only "$CANDIDATE"
+          mise trust
+          mise run harness-setup
           git diff --exit-code HEAD
-          git add -- .chrono-harness .config/mise .github AGENTS.md CLAUDE.md
-          git status --short
-          git diff --cached --stat
-          test -z "$(git diff --cached --name-only --diff-filter=MDTR)"
-          git diff --cached --name-only | while IFS= read -r file; do
-            mode=$(git ls-files -s -- "$file" | cut -d' ' -f1)
-            git show ":$file" | jq -Rs --arg p "$file" --arg m "$mode" '{path:$p,mode:$m,type:"blob",content:.}'
-          done | jq -s '{base_tree:"67b01c7c25b2ab0d38bded4db7c131a31dd541ce",tree:.}' > "$RUNNER_TEMP/tree.json"
-          git write-tree
-          sha256sum "$RUNNER_TEMP/tree.json"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+          git rev-parse HEAD 'HEAD^{tree}'
+      - name: Run the registered developer check
+        run: |
+          cd "$RUNNER_TEMP/gln-check"
+          mise run harness-check
+      - name: Retain raw check output
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: gln-adoption
-          path: ${{ runner.temp }}/tree.json
-          if-no-files-found: error
+          name: gln-developer-check
+          path: ${{ runner.temp }}/gln-check/.chrono-harness/state/collection/
+          if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 1
