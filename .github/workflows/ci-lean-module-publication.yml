@@ -1,0 +1,143 @@
+name: Publish Lean module shards
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        required: true
+        type: string
+      kind:
+        required: true
+        type: string
+      already_published:
+        required: true
+        type: boolean
+      compiler_prepared:
+        description: Stage the saved plan after the exclusive compiler coordinator succeeds
+        type: boolean
+        default: false
+
+permissions: {}
+defaults:
+  run:
+    shell: sh
+env:
+  CACHE_COMMIT: 0fa6f2f384cb32dffc1df052b939aee865f62070
+  INPUT_KIND: ${{ inputs.kind }}
+  LEAN_CACHE_ACTION_PATH: ${{ github.workspace }}/cache-action
+  STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS: '21600'
+
+jobs:
+  stage:
+    if: inputs.kind == 'compiler' && inputs.compiler_prepared && !inputs.already_published
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source }}
+          path: gln
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ env.CACHE_COMMIT }}
+          path: cache
+          persist-credentials: false
+      - name: Build the pinned compiler cache from its lockfile
+        working-directory: cache/compiler-cache
+        env:
+          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+          LEAN_CACHE_BRANCH: main
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+          rustc --version
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
+          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/target/release/compiler-release-coordinator"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: actions/cache
+          ref: 3edfce9056124e459a23f683a21433670d47daca
+          path: cache-action
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Supply the Actions runtime to the pinned cache SDK
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: module-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}
+          digest-mismatch: error
+      - name: Stage and read back the immutable module index
+        working-directory: gln
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STRATALINT_CACHE_WRITES: 'true'
+        run: '"$PUBLISHER" module-stage'
+
+  verify:
+    needs: stage
+    if: >-
+      !cancelled() && inputs.kind == 'compiler' &&
+      (needs.stage.result == 'success' || (inputs.already_published && needs.stage.result == 'skipped'))
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci-lean-module-verify.yml
+    with:
+      kind: ${{ inputs.kind }}
+      source: ${{ inputs.source }}
+      exact: true
+      staged: ${{ !inputs.already_published }}
+
+  promote:
+    needs: [stage, verify]
+    if: >-
+      !cancelled() && !inputs.already_published && inputs.kind == 'compiler' &&
+      needs.stage.result == 'success' && needs.verify.result == 'success'
+    runs-on: ubuntu-24.04
+    environment:
+      name: cache-release
+      deployment: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source }}
+          path: gln
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ env.CACHE_COMMIT }}
+          path: cache
+          persist-credentials: false
+      - name: Build the pinned compiler cache from its lockfile
+        working-directory: cache/compiler-cache
+        env:
+          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+          LEAN_CACHE_BRANCH: main
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+          rustc --version
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
+          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/target/release/compiler-release-coordinator"
+      - name: Publish the verified index
+        working-directory: gln
+        env:
+          LEAN_COMPILER_VERIFIED_INDEX_SHA256: ${{ needs.verify.outputs.candidate_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+          STRATALINT_CACHE_WRITES: 'true'
+          INPUT_VERSION: ${{ format('lean-modules-{0}', inputs.source) }}
+        run: '"$PUBLISHER" module-promote'
