@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 35
     env:
       CHRONO_WORKTREE_TIMER: "off"
-      CANDIDATE: b3878aa9abf181c96b9acc3c00b72c8111942b78
+      CANDIDATE: 26a1591317e48215839b6d25ca221003d727dc2e
       BASE: b3878aa9abf181c96b9acc3c00b72c8111942b78
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
