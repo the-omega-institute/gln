@@ -1,0 +1,238 @@
+name: Publish compiler module shards
+
+on:
+  workflow_call:
+    outputs:
+      skipped_unpinned:
+        description: The protected pin job skipped this run before choosing a source
+        value: ${{ jobs.pin.outputs.skipped_unpinned }}
+    inputs:
+      kind:
+        required: true
+        type: string
+      shard_mib:
+        required: true
+        type: number
+
+defaults:
+  run:
+    shell: sh
+env:
+  CACHE_COMMIT: dc087f69c3cf287289f40f875d4114a70caeed05
+  INPUT_KIND: ${{ inputs.kind }}
+  LEAN_CACHE_ACTION_PATH: ${{ github.workspace }}/cache-action
+  STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS: '21600'
+
+jobs:
+
+  pin:
+    if: >-
+      inputs.kind == 'compiler' && github.workflow_ref == format('{0}/.github/workflows/cache-release-publish.yml@refs/heads/main', github.repository) &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      (github.event_name == 'push' || github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'loning' && github.triggering_actor == 'loning'))
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-deployment-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      source: ${{ steps.pin.outputs.source }}
+      already_published: ${{ steps.pin.outputs.already_published }}
+      skipped_unpinned: ${{ steps.pin.outputs.skipped_unpinned }}
+      superseded: ${{ steps.pin.outputs.superseded }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ env.CACHE_COMMIT }}
+          path: cache
+          persist-credentials: false
+      - name: Build the pinned compiler cache from its lockfile
+        working-directory: cache/compiler-cache
+        env:
+          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+          LEAN_CACHE_BRANCH: main
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+          rustc --version
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
+          echo "COORDINATOR=$RUNNER_TEMP/target/release/compiler-release-coordinator" >> "$GITHUB_ENV"
+          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/target/release/compiler-release-coordinator"
+      - id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPILER_RESUME_SOURCE: ${{ vars.COMPILER_RESUME_SOURCE }}
+        run: '"$PUBLISHER" pin-compiler'
+      - name: Report an already published compiler cache
+        if: steps.pin.outputs.already_published == 'true' && steps.pin.outputs.superseded != 'true'
+        run: echo 'Compiler cache release already published (100%).' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Record superseded compiler workflow
+        if: steps.pin.outputs.skipped_unpinned == 'true'
+        run: echo 'Protected main advanced before this publication chose a source.'
+      - if: steps.pin.outputs.upload == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: generation-pin-${{ github.run_id }}
+          path: ${{ runner.temp }}/pin/source
+          if-no-files-found: error
+
+  plan:
+    needs: pin
+    if: >-
+      !cancelled() &&
+      needs.pin.result == 'success' && needs.pin.outputs.source != '' &&
+      needs.pin.outputs.superseded != 'true' && needs.pin.outputs.already_published != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      source: ${{ needs.pin.outputs.source }}
+      has_work: ${{ steps.staged.outputs.staged_complete == 'true' && 'false' || steps.plan.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.pin.outputs.source }}
+          path: gln
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ env.CACHE_COMMIT }}
+          path: cache
+          persist-credentials: false
+      - name: Build the pinned compiler cache from its lockfile
+        working-directory: cache/compiler-cache
+        env:
+          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+          LEAN_CACHE_BRANCH: main
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+          rustc --version
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
+          echo "COORDINATOR=$RUNNER_TEMP/target/release/compiler-release-coordinator" >> "$GITHUB_ENV"
+          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/target/release/compiler-release-coordinator"
+      - name: Install pinned elan
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+          tar -xzf elan.tar.gz elan-init
+          ./elan-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: actions/cache
+          ref: 3edfce9056124e459a23f683a21433670d47daca
+          path: cache-action
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Supply the Actions runtime to the pinned cache SDK
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5
+      - name: Load the source-pinned compiler plan or plan the checkout
+        id: plan
+        working-directory: gln
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STRATALINT_CACHE_WRITES: 'true'
+          SHARD_MIB: ${{ inputs.shard_mib }}
+          LEAN_COMPILER_WORKERS: ${{ vars.LEAN_COMPILER_WORKERS }}
+        run: |
+          git rev-parse HEAD
+          lean --version
+          lake --version
+          time "$PUBLISHER" module-plan
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: module-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/module-plan.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Check the staged compiler index against the saved plan
+        if: steps.plan.outputs.has_work == 'true'
+        id: staged
+        working-directory: gln
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"$PUBLISHER" check-staged-compiler --repository "$PWD" --plan "$RUNNER_TEMP/module-plan.json"'
+
+  prepare:
+    needs: plan
+    if: github.run_attempt == 1 && inputs.kind == 'compiler' && needs.plan.outputs.has_work == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          path: gln
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ env.CACHE_COMMIT }}
+          path: cache
+          persist-credentials: false
+      - name: Build the pinned compiler cache from its lockfile
+        working-directory: cache/compiler-cache
+        env:
+          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+          LEAN_CACHE_BRANCH: main
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+          rustc --version
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
+          echo "COORDINATOR=$RUNNER_TEMP/target/release/compiler-release-coordinator" >> "$GITHUB_ENV"
+          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/target/release/compiler-release-coordinator"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: actions/cache
+          ref: 3edfce9056124e459a23f683a21433670d47daca
+          path: cache-action
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Supply the Actions runtime to the pinned cache SDK
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: module-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}
+          digest-mismatch: error
+      - name: Select unfinished compiler work
+        working-directory: gln
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STRATALINT_CACHE_WRITES: 'true'
+          LEAN_MODULE_ACTIONS_CACHE: '1'
+        run: '"$COORDINATOR" --prepare-only --plan "$RUNNER_TEMP/module-plan.json" --directory "$RUNNER_TEMP/compiler-resume"'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: compiler-resume-plan-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/compiler-resume/module-plan.json
+            ${{ runner.temp }}/compiler-resume/compiler-producer/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: compiler-pending-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compiler-resume/pending.json
+          if-no-files-found: error
