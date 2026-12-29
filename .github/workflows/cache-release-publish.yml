@@ -39,6 +39,7 @@ jobs:
     permissions:
       contents: write
       actions: write
+      deployments: write
     uses: ./.github/workflows/ci-compiler-release-writer.yml
     with:
       kind: compiler
