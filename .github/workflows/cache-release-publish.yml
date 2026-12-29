@@ -1,0 +1,92 @@
+name: Run the ported Lean cache publisher against gln
+on:
+  push:
+    branches: [integration/gln-cache-cd]
+    paths: [.github/workflows/cache-release-publish.yml]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: sh
+jobs:
+  plan:
+    if: github.repository == 'the-omega-institute/gln'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      INPUT_KIND: compiler
+      SHARD_MIB: '256'
+      CACHE_COMMIT: 'ff5eddadfdd585ff01ebae7dc3acc8ccdc9414a7'
+      SOURCE: '1ee36dcc2bbfb4f5291a434b9bbc39f83551a444'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.SOURCE }}
+          path: gln
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ env.CACHE_COMMIT }}
+          path: cache
+          persist-credentials: false
+      - name: Build the transferred publication binary with its lock
+        working-directory: cache
+        id: binary
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+          rustc --version
+          cargo build --release --locked --manifest-path compiler-cache/Cargo.toml --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication
+          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication"
+      - name: Install pinned elan
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+          tar -xzf elan.tar.gz elan-init
+          ./elan-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Select the original gln toolchain and inputs
+        working-directory: gln
+        id: inputs
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git ls-files -- '*.lean' | wc -l
+          sha256sum lean-toolchain lakefile.toml lake-manifest.json
+          lean --version
+          lake --version
+      - name: Resolve gln dependencies using the original compiler-source-graph
+        id: graph
+        working-directory: gln
+        run: |
+          "$PUBLISHER" compiler-source-graph ForMathlib.BasicLemmas ForMathlib.DiracLemmas ForMathlib.AbsolutelyContinuousLemmas > "$RUNNER_TEMP/graph.json"
+          jq '{roots,modules:(.modules|length),reachable:(.graph|length)}' "$RUNNER_TEMP/graph.json"
+      - name: Read original compiler-source-keys from gln
+        if: ${{ !cancelled() && steps.inputs.outcome == 'success' }}
+        working-directory: gln
+        run: |
+          "$PUBLISHER" compiler-source-keys ForMathlib.BasicLemmas ForMathlib.DiracLemmas ForMathlib.AbsolutelyContinuousLemmas > "$RUNNER_TEMP/keys.json"
+          jq '{environment,targets}' "$RUNNER_TEMP/keys.json"
+      - name: Call plan-compiler-checkout without publisher credentials
+        if: ${{ !cancelled() && steps.binary.outcome == 'success' }}
+        working-directory: gln
+        run: |
+          "$PUBLISHER" plan-compiler-checkout
+      - name: Keep the original files and disk readings
+        if: always()
+        working-directory: gln
+        run: |
+          git diff --exit-code HEAD
+          df -h .
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: compiler-plan-inputs
+          path: |
+            ${{ runner.temp }}/keys.json
+            ${{ runner.temp }}/graph.json
+            ${{ runner.temp }}/module-plan.json
+          if-no-files-found: warn
+          retention-days: 3
