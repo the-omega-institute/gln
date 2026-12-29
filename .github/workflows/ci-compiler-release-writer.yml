@@ -39,8 +39,10 @@ jobs:
     permissions:
       contents: read
       actions: read
+      deployments: write
     outputs:
       source: ${{ steps.pin.outputs.source }}
+      deployment_attempt: ${{ steps.deployment.outputs.deployment_attempt }}
       already_published: ${{ steps.pin.outputs.already_published }}
       skipped_unpinned: ${{ steps.pin.outputs.skipped_unpinned }}
       superseded: ${{ steps.pin.outputs.superseded }}
@@ -74,6 +76,70 @@ jobs:
           name: generation-pin-${{ github.run_id }}
           path: ${{ runner.temp }}/pin/source
           if-no-files-found: error
+      - name: Start the deployment for the pinned source
+        id: deployment
+        if: steps.pin.outputs.source != '' && steps.pin.outputs.superseded != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SOURCE: ${{ steps.pin.outputs.source }}
+          RESULT: in_progress
+        run: &record-deployment |
+          set -eu
+          api="repos/$GITHUB_REPOSITORY/deployments"
+          log="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/cache-release-publish.yml@refs/heads/main"
+          test "${#RELEASE_SOURCE}" = 40
+          case "$RELEASE_SOURCE" in *[!0-9a-f]*) exit 1 ;; esac
+          case "${STARTED_ATTEMPT:-}" in
+            '') ;;
+            0*|*[!0-9]*) exit 1 ;;
+            *) test "$STARTED_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT" ;;
+          esac
+          if [ "$RESULT" = in_progress ]; then
+            echo "deployment_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          fi
+          payload=$(jq -cn --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            '{workflow_run_id:$run, run_attempt:$attempt}')
+          # Failed-job reruns may reuse the pin job from an earlier attempt.
+          gh api --paginate --slurp "$api?environment=cache-release&task=deploy&per_page=100" > "$RUNNER_TEMP/deployments.json"
+          id=$(jq -er --argjson key "$payload" --arg source "$RELEASE_SOURCE" '
+            [ .[][] | select(.payload.workflow_run_id? == $key.workflow_run_id and
+              .creator.login == "github-actions[bot]" and
+              .description == "Cache Release Publish (writer v2)") ] as $history
+            | if any($history[]; .sha != $source) then error("conflicting deployment source")
+              elif ($history | group_by(.payload.run_attempt) | any(length > 1))
+                then error("duplicate deployment attempt")
+              else [$history[] | select(.payload == $key)] end
+            | if length == 0 then "new" else .[0].id end' "$RUNNER_TEMP/deployments.json")
+          if [ "$id" = new ]; then
+            # Once allocation was attempted, only rediscover it. Never replay a lost POST.
+            test "${STARTED_ATTEMPT:-}" != "$GITHUB_RUN_ATTEMPT"
+            jq -n --arg source "$RELEASE_SOURCE" --argjson payload "$payload" \
+              '{ref:$source,environment:"cache-release",auto_merge:false,required_contexts:[],
+                description:"Cache Release Publish (writer v2)",payload:$payload}' > "$RUNNER_TEMP/create.json"
+            gh api "$api" --input "$RUNNER_TEMP/create.json" > "$RUNNER_TEMP/created.json"
+            id=$(jq -er --arg source "$RELEASE_SOURCE" --argjson key "$payload" '
+              select(.sha==$source and .environment=="cache-release" and .payload==$key)
+              | .id' "$RUNNER_TEMP/created.json")
+          fi
+          printf '%s\n' "$id" | grep -Eq '^[1-9][0-9]*$'
+          statuses="$api/$id/statuses"
+          latest=$(gh api "$statuses?per_page=1" --jq '.[0].state // "new"')
+          case "$RESULT" in
+            in_progress) state=in_progress; description="Cache Release Publish in progress" ;;
+            success|failure) state=$RESULT; description="Cache Release Publish finished ($RESULT)" ;;
+            cancelled) state=error; description="Cache Release Publish finished (cancelled)" ;;
+            *) exit 1 ;;
+          esac
+          echo "cache-release $id ($RELEASE_SOURCE) $latest -> $state $log"
+          case "$latest:$state" in
+            "$state:$state"|success:in_progress|failure:in_progress|error:in_progress|inactive:in_progress) exit 0 ;;
+          esac
+          gh api "$statuses" -f state="$state" -f description="$description" -f log_url="$log" -F auto_inactive=false \
+            > "$RUNNER_TEMP/status.json"
+          jq -e --arg state "$state" --arg log "$log" '.state==$state and .log_url==$log' "$RUNNER_TEMP/status.json"
 
   plan:
     needs: pin
@@ -324,3 +390,27 @@ jobs:
       source: ${{ needs.pin.outputs.source }}
       already_published: ${{ needs.pin.outputs.already_published == 'true' }}
       compiler_prepared: true
+
+  deployment:
+    needs: [pin, plan, prepare, coordinate, finish]
+    if: >-
+      always() && inputs.kind == 'compiler' && github.repository == 'the-omega-institute/gln' &&
+      needs.pin.outputs.source != '' && needs.pin.outputs.superseded != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      deployments: write
+    steps:
+      - name: Finish the deployment for this attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SOURCE: ${{ needs.pin.outputs.source }}
+          STARTED_ATTEMPT: ${{ needs.pin.outputs.deployment_attempt }}
+          RESULT: >-
+            ${{ (cancelled() || needs.pin.result == 'cancelled' || needs.plan.result == 'cancelled' ||
+                 needs.prepare.result == 'cancelled' || needs.coordinate.result == 'cancelled' ||
+                 needs.finish.result == 'cancelled') && 'cancelled' ||
+                (needs.pin.result == 'success' && needs.finish.result == 'success' &&
+                 (needs.plan.result == 'success' || needs.plan.result == 'skipped') &&
+                 (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') &&
+                 (needs.coordinate.result == 'success' || needs.coordinate.result == 'skipped')) && 'success' || 'failure' }}
+        run: *record-deployment
