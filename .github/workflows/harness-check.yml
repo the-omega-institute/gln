@@ -1,57 +1,179 @@
-name: First registration of the gln fork
+# chrono-ci: owned github-job-gating/v1
+name: "check"
 on:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main]
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Full base commit OID (omit only with initial)
+        required: false
+        type: string
+      candidate:
+        description: Full candidate commit OID
+        required: true
+        type: string
+      initial:
+        description: Explicit parentless initial inventory
+        required: true
+        default: false
+        type: boolean
 permissions:
   contents: read
-defaults:
-  run:
-    shell: sh
+  actions: read
+concurrency:
+  group: "chrono-ci:.github/workflows/harness-check.yml:${{ github.event_name }}:${{ github.event.pull_request.number || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  inventory:
-    name: gln initial registration
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+  detect:
+    if: ${{ github.event.deleted != true && !(github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)) }}
+    name: Detect registered DELTA
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 45
+    outputs:
+      detection: ${{ steps.detect.outputs.detection }}
+      unit_setup: ${{ steps.detect.outputs.unit_setup }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Acquire declared detector source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .chrono-harness/
+            .github/workflows/harness-check.yml
+            .config/mise/conf.d/
+          persist-credentials: true
+      - name: Bootstrap registered detector tools
+        shell: bash
+        run: |
+          'sh' '.chrono-harness/ci/bootstrap.sh'
+      - name: Detect required units from fixed Git endpoints
+        id: detect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHRONO_WORKFLOW_REVISION: ${{ github.workflow_sha }}
+        run: |
+          '.chrono-harness/bin/chrono-ci' detect --host-root . --config '.chrono-harness/ci/github.json' --github-output "$GITHUB_OUTPUT"
+      - name: Preserve detector evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chrono-detector-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ".chrono-harness/state/detection/"
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+  unit_setup:
+    outputs:
+      production: ${{ steps.production.outputs.production }}
+    name: "Host installation"
+    needs: detect
+    if: ${{ needs.detect.outputs.unit_setup == 'true' }}
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          persist-credentials: false
-      - name: Bootstrap the initial registry
-        run: sh .chrono-harness/ci/bootstrap.sh
-      - name: Compare the fixed Git inventory with the host's registered paths
+          filter: blob:none
+          persist-credentials: true
+      - name: Bootstrap registered tools
+        shell: bash
         run: |
-          git rev-parse HEAD 'HEAD^{tree}'
-          git diff --exit-code 9924a353b78b2920c20fdf585ae0e302d6206451 HEAD -- '*.lean' README.md LICENSE comparator.json lean-toolchain lake-manifest.json lakefile.toml
-          git -c core.quotePath=false ls-tree -r --name-only HEAD > "$RUNNER_TEMP/actual"
-          jq -r '.files[].path' .chrono-harness/FILEMAP.json > "$RUNNER_TEMP/registered"
-          jq -r '.reserved_files[].selector | .directory + "/**/*" + .suffix' .chrono-harness/FILEMAP.json > "$RUNNER_TEMP/sets"
-          while IFS= read -r pattern; do
-            git -c core.quotePath=false ls-files -- ":(glob)$pattern" >> "$RUNNER_TEMP/registered"
-          done < "$RUNNER_TEMP/sets"
-          wc -l "$RUNNER_TEMP/actual" "$RUNNER_TEMP/registered"
-          LC_ALL=C sort "$RUNNER_TEMP/actual" > "$RUNNER_TEMP/a"
-          LC_ALL=C sort "$RUNNER_TEMP/registered" > "$RUNNER_TEMP/b"
-          diff -q "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
-          test "$(readlink AGENTS.md)" = CLAUDE.md
-          .chrono-harness/bin/chrono-instructions rules --host-root . > /dev/null
-          .chrono-harness/bin/chrono-pr --help > /dev/null
-      - name: Verify Rust contracts on the first registered tree
+          'sh' '.chrono-harness/ci/bootstrap.sh'
+      - name: Canonical harness check
+        shell: bash
+        env:
+          CHRONO_CHECK_SOURCE: ci
+          CHRONO_CI_DETECTION: ${{ needs.detect.outputs.detection }}
+          CHRONO_WORKFLOW_REVISION: ${{ github.workflow_sha }}
         run: |
-          export PATH="$PWD/.chrono-harness/bin:$PATH"
-          chrono-judge-registration rust-contracts .chrono-harness/config.json --candidate "$(git rev-parse HEAD)"
-      - name: Prove host adapters
+          '.chrono-harness/bin/chrono-harness' 'check' '--unit' 'setup'
+      - name: Bind original unit artifact production
+        id: production
+        shell: bash
         run: |
-          export PATH="$PWD/.chrono-harness/bin:$PATH"
-          verus --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 .chrono-harness/ci/host_adapters.rs
-      - name: Check the planned DELTA workflow at its exact source
+          '.chrono-harness/bin/chrono-ci' production --host-root . --config '.chrono-harness/ci/github.json' --unit 'setup' --github-output "$GITHUB_OUTPUT"
+      - name: Preserve actual check evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chrono-unit-setup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ".chrono-harness/state/setup/"
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: true
+  aggregate:
+    name: "check"
+    needs: ["detect","unit_setup"]
+    if: ${{ always() && needs.detect.result != 'skipped' }}
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: true
+      - name: Bootstrap registered tools
+        shell: bash
         run: |
-          git fetch --no-tags origin d848e6b1426caf49a3f3a4d228e733678d271933
-          git diff --exit-code HEAD d848e6b1426caf49a3f3a4d228e733678d271933 -- . ':!.github/workflows/harness-check.yml'
-          git show d848e6b1426caf49a3f3a4d228e733678d271933:.github/workflows/harness-check.yml > "$RUNNER_TEMP/activation.yml"
-          cp "$RUNNER_TEMP/activation.yml" .github/workflows/harness-check.yml
-          test "$(git hash-object .github/workflows/harness-check.yml)" = "$(git rev-parse d848e6b1426caf49a3f3a4d228e733678d271933:.github/workflows/harness-check.yml)"
-          export PATH="$PWD/.chrono-harness/bin:$PATH"
-          sh .chrono-harness/check-installation.sh
+          'sh' '.chrono-harness/ci/bootstrap.sh'
+      - name: Canonical harness check
+        shell: bash
+        env:
+          CHRONO_CHECK_SOURCE: ci
+          CHRONO_CI_DETECTION: ${{ needs.detect.outputs.detection }}
+          CHRONO_CI_NEEDS: ${{ toJSON(needs) }}
+          CHRONO_WORKFLOW_REVISION: ${{ github.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          '.chrono-harness/bin/chrono-harness' 'check' '--collect'
+      - name: Preserve actual check evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chrono-collection-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ".chrono-harness/state/collection/"
+          if-no-files-found: error
+          include-hidden-files: true
+  standalone:
+    if: ${{ github.event.deleted != true && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)) }}
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Bootstrap registered tools
+        shell: bash
+        run: |
+          'sh' '.chrono-harness/ci/bootstrap.sh'
+      - name: Canonical harness check
+        shell: bash
+        env:
+          CHRONO_CHECK_SOURCE: ci
+          CHRONO_WORKFLOW_REVISION: ${{ github.workflow_sha }}
+        run: |
+          '.chrono-harness/bin/chrono-harness' 'check'
+      - name: Preserve actual check evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chrono-standalone-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ".chrono-harness/state/collection/"
+          if-no-files-found: error
+          include-hidden-files: true
