@@ -18,7 +18,7 @@ defaults:
   run:
     shell: sh
 env:
-  CACHE_COMMIT: 10967f7acdfff0799cb884c18c74a74d0309e9c1
+  CACHE_COMMIT: dc087f69c3cf287289f40f875d4114a70caeed05
   INPUT_KIND: ${{ inputs.kind }}
   LEAN_CACHE_ACTION_PATH: ${{ github.workspace }}/cache-action
   STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS: '21600'
