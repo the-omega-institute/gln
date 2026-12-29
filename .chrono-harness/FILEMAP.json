@@ -553,6 +553,8 @@
         ]
       }
     },
+    { "path": ".github/workflows/cache-release-publish.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": { "role": "data", "roots": [] } },
+    { "path": ".github/workflows/ci-compiler-release-writer.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": { "role": "data", "roots": [] } },
     {
       "path": ".github/workflows/harness-check.yml",
       "owner": "host",
