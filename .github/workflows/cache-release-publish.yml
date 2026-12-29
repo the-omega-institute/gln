@@ -36,7 +36,7 @@ jobs:
       queue: max
     permissions:
       contents: write
-      actions: read
+      actions: write
     uses: ./.github/workflows/ci-compiler-release-writer.yml
     with:
       kind: compiler

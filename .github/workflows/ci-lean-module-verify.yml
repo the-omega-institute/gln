@@ -1,0 +1,137 @@
+name: Verify a published Lean module shard
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        required: true
+        type: string
+      exact:
+        description: Require artifacts from the exact source
+        type: boolean
+        default: false
+      staged:
+        description: Verify the unpublished candidate of this kind
+        type: boolean
+        default: false
+      kind:
+        description: Set to compiler for exact recovery
+        type: string
+        default: ''
+
+    outputs:
+      candidate_sha256:
+        description: Digest of the compiler candidate used by the successful Lake verification
+        value: ${{ jobs.recover.outputs.candidate_sha256 }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: sh
+env:
+  CACHE_COMMIT: 0fa6f2f384cb32dffc1df052b939aee865f62070
+  INPUT_KIND: ${{ inputs.kind }}
+  LEAN_CACHE_ACTION_PATH: ${{ github.workspace }}/cache-action
+  STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS: '21600'
+
+jobs:
+  recover:
+    if: inputs.exact && inputs.kind == 'compiler'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      candidate_sha256: ${{ steps.restore_compilers.outputs.candidate_sha256 }}
+    permissions:
+      contents: read
+      actions: read
+    env:
+      STRATALINT_CACHE_WRITES: 'false'
+      CACHE_SCOPE: ForMathlib.BasicLemmas
+      IMPORT_SCOPE: ForMathlib.DiracLemmas
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source }}
+          path: gln
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ env.CACHE_COMMIT }}
+          path: cache
+          persist-credentials: false
+      - name: Build the pinned compiler cache from its lockfile
+        working-directory: cache/compiler-cache
+        env:
+          LEAN_CACHE_REPOSITORY: the-omega-institute/gln
+          LEAN_CACHE_BRANCH: main
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CACHE_COMMIT"
+          rustc --version
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/target" --bin trureturing-compiler-publication --bin compiler-release-coordinator
+          echo "PUBLISHER=$RUNNER_TEMP/target/release/trureturing-compiler-publication" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/target/release/compiler-release-coordinator"
+      - name: Install pinned elan
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+          tar -xzf elan.tar.gz elan-init
+          ./elan-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check the pinned checkout and compiler
+        working-directory: gln
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          lean --version
+          lake --version
+      - name: Prepare the upstream packages from the gln lockfile
+        working-directory: gln
+        run: |
+          lake exe cache get Mathlib.Algebra.Order.BigOperators.GroupWithZero.Finset Mathlib.Order.WithBot Mathlib.Tactic.Convert Mathlib.Tactic.NormNum.Core Mathlib.MeasureTheory.Measure.GiryMonad Mathlib.MeasureTheory.Measure.Real
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = "$(jq -er '.packages[] | select(.name == "mathlib") | .rev' lake-manifest.json)"
+          git diff --exit-code HEAD -- lean-toolchain lakefile.toml lake-manifest.json
+          df -h .
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: actions/cache
+          ref: 3edfce9056124e459a23f683a21433670d47daca
+          path: cache-action
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Supply the Actions runtime to the pinned cache SDK
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5
+      - name: Select the two compiler roots for exact recovery
+        working-directory: gln
+        run: |
+          test ! -e .lake/build/lib/lean/ForMathlib/BasicLemmas.olean
+          test ! -e .lake/build/lib/lean/ForMathlib/DiracLemmas.olean
+          printf '%s\n' "$CACHE_SCOPE" "$IMPORT_SCOPE" > "$RUNNER_TEMP/verification-compilers"
+      - name: Restore the exact compiler index and shards with verified Release fallback
+        id: restore_compilers
+        working-directory: gln
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEAN_CACHE_OBSERVE: '1'
+          LEAN_MODULE_READ_TRACE: '1'
+          LEAN_MODULE_ACTIONS_CACHE: '1'
+          STAGED: ${{ inputs.staged }}
+          SHARD_RELEASE_TAG: ${{ format('lean-modules-{0}', inputs.source) }}
+        run: |
+          "$PUBLISHER" module-shard-recovery restore compiler "$STAGED" "$SHARD_RELEASE_TAG" targets-file "$RUNNER_TEMP/verification-compilers"
+      - name: Load both restored roots without compiling
+        working-directory: gln
+        run: |
+          test -s .lake/build/lib/lean/ForMathlib/BasicLemmas.olean
+          test -s .lake/build/lib/lean/ForMathlib/DiracLemmas.olean
+          if [ -d .lake/build/lean-inspector/modules ]; then
+            test -z "$(find .lake/build/lean-inspector/modules -type f -print -quit)"
+          fi
+          lake --no-build build "+$CACHE_SCOPE:olean" "+$IMPORT_SCOPE:olean"
