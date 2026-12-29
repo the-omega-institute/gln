@@ -1,0 +1,59 @@
+_commit: v0.2.10
+_src_path: gh:chrono-harness/chrono-harness-copier
+check_command: chrono-harness check
+check_os: ubuntu-24.04
+dependabot_auto_merge: false
+dependabot_updates:
+-   directory: /
+    groups:
+        github-actions:
+            exclude-patterns:
+            - chrono-harness/*
+            patterns:
+            - '*'
+    package-ecosystem: github-actions
+    schedule:
+        interval: daily
+dev_branch: main
+features:
+- cache
+- ci
+- diagnostics
+- distribution
+- harness
+- host-bootstrap
+- host-release
+- inputs
+- instructions
+- judge-ci
+- judge-cost
+- judge-filemap
+- judge-mixed
+- judge-projects
+- registration
+- judge-routes
+- judge-workflow
+- pr
+- test-git
+- worktree
+- verus
+generate_check: true
+github_templates: true
+language: zh-CN
+local_check_retention: false
+manage_roadmap: false
+native_check_keep_seconds: 0
+portable_guides: false
+project_guide: 本仓是 constantterm/gln 的组织 fork。PR 以 the-omega-institute/gln 的 main 为目标。按
+    lean-toolchain 和 lake-manifest.json 保留原锁，使用 lake build 编译 lakefile.toml 中的 Top
+    至 Top8。Chrono Harness 检查安装与 Rust 契约，Lean 编译结果单独核对。Lean 文件由根 FILEMAP 中的显式目录和后缀在固定提交上展开，新目录需单独登记。
+release_plan: {}
+repository: the-omega-institute/gln
+required_check: check
+rust_contracts: true
+strict_host_adapters: {}
+tool_install_channels: stable
+tool_versions: {}
+worktree_maintenance: true
+worktree_operations: []
+
