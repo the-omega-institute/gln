@@ -43,9 +43,25 @@ runs:
 
     # Linux x64 binaries from the protected builds in gln runs 52615905118 and 52619070275.
     # A new pin builds from source until it has its own independently observed digests.
+    - name: Check the tools delivered with this parent attempt
+      id: bound
+      if: env.CACHE_COMMIT == 'c6b76ce4572d8c925504ac13a05a7fe113e092eb'
+      shell: sh
+      run: |
+        set -eu
+        cat > "$RUNNER_TEMP/compiler.sha256" <<'SUMS'
+        8cbfd2be1849ac77874b537f6f83f33f577928ec9ab13c8fdda39d7f0ba093ec  trureturing-compiler-publication
+        f5e641224be84773bb5c22b390e3917caa50d98b4518b4c32796a82c4c44a177  compiler-release-coordinator
+        SUMS
+        if [ -n "${COMPILER_PARENT_ATTEMPT:-}" ]; then
+          tools="$RUNNER_TEMP/compiler-parent/compiler-resume-plan-$COMPILER_PARENT_ATTEMPT/tools"
+          if [ -d "$tools" ] && (cd "$tools" && sha256sum -c "$RUNNER_TEMP/compiler.sha256"); then
+            echo parent=true >> "$GITHUB_OUTPUT"
+          fi
+        fi
     - name: Restore the two bound tools
       id: tools
-      if: env.CACHE_COMMIT == 'c6b76ce4572d8c925504ac13a05a7fe113e092eb'
+      if: steps.bound.outcome == 'success' && steps.bound.outputs.parent != 'true'
       uses: actions/cache/restore@3edfce9056124e459a23f683a21433670d47daca
       continue-on-error: true
       with:
@@ -53,24 +69,25 @@ runs:
         path: |
           tool-cache/trureturing-compiler-publication
           tool-cache/compiler-release-coordinator
-    - name: Authenticate both tools before use
+    - name: Install only authenticated tools
       id: checked
       shell: sh
       env:
         HIT: ${{ steps.tools.outputs.cache-hit }}
+        PARENT: ${{ steps.bound.outputs.parent }}
       run: |
         set -eu
-        cat > "$RUNNER_TEMP/compiler.sha256" <<'SUMS'
-        8cbfd2be1849ac77874b537f6f83f33f577928ec9ab13c8fdda39d7f0ba093ec  trureturing-compiler-publication
-        f5e641224be84773bb5c22b390e3917caa50d98b4518b4c32796a82c4c44a177  compiler-release-coordinator
-        SUMS
-        if [ "$HIT" = true ] && (cd tool-cache && sha256sum -c "$RUNNER_TEMP/compiler.sha256"); then
-          install -d "$RUNNER_TEMP/target/release"
-          install -m 0555 tool-cache/trureturing-compiler-publication tool-cache/compiler-release-coordinator "$RUNNER_TEMP/target/release/"
-          echo ready=true >> "$GITHUB_OUTPUT"
+        if [ "$PARENT" = true ]; then
+          tools="$RUNNER_TEMP/compiler-parent/compiler-resume-plan-$COMPILER_PARENT_ATTEMPT/tools"
+        elif [ "$HIT" = true ] && (cd tool-cache && sha256sum -c "$RUNNER_TEMP/compiler.sha256"); then
+          tools=tool-cache
         else
           rm -rf tool-cache
+          exit 0
         fi
+        install -d "$RUNNER_TEMP/target/release"
+        install -m 0555 "$tools/trureturing-compiler-publication" "$tools/compiler-release-coordinator" "$RUNNER_TEMP/target/release/"
+        echo ready=true >> "$GITHUB_OUTPUT"
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       if: steps.checked.outputs.ready != 'true'
       with:
@@ -95,12 +112,12 @@ runs:
       working-directory: ${{ runner.temp }}/target/release
       env:
         SEED: ${{ inputs.seed }}
-        HIT: ${{ steps.tools.outputs.cache-hit }}
+        HIT: ${{ steps.bound.outputs.parent || steps.tools.outputs.cache-hit }}
       run: |
         set -eu
         sha256sum trureturing-compiler-publication compiler-release-coordinator
         echo "PUBLISHER=$PWD/trureturing-compiler-publication" >> "$GITHUB_ENV"
-        if [ "$SEED" = true ] && [ "$HIT" != true ] && sha256sum -c "$RUNNER_TEMP/compiler.sha256"; then
+        if [ "$SEED" = true ] && [ "$HIT" != true ] && [ -f "$RUNNER_TEMP/compiler.sha256" ] && sha256sum -c "$RUNNER_TEMP/compiler.sha256"; then
           mkdir "$GITHUB_WORKSPACE/tool-cache"
           cp trureturing-compiler-publication compiler-release-coordinator "$GITHUB_WORKSPACE/tool-cache/"
           echo save=true >> "$GITHUB_OUTPUT"

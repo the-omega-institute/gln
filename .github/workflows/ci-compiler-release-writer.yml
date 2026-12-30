@@ -262,13 +262,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           STRATALINT_CACHE_WRITES: 'true'
-        run: '"$PUBLISHER" compiler-coordinate-prepare'
+        run: &prepare-resume |
+          set -eu
+          "$PUBLISHER" compiler-coordinate-prepare
+          test -s "$RUNNER_TEMP/compiler-resume/module-plan.json"
+          # Workers already download this attempt's plan. Include only a known pair.
+          cd "$RUNNER_TEMP/target/release"
+          if [ -f "$RUNNER_TEMP/compiler.sha256" ] && sha256sum -c "$RUNNER_TEMP/compiler.sha256"; then
+            tools="$RUNNER_TEMP/compiler-resume/tools"
+            mkdir "$tools"
+            cp trureturing-compiler-publication compiler-release-coordinator "$tools/"
+          fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: compiler-resume-plan-${{ github.run_attempt }}
-          path: |
+          path: &resume-files |
             ${{ runner.temp }}/compiler-resume/module-plan.json
             ${{ runner.temp }}/compiler-resume/compiler-producer/
+            ${{ runner.temp }}/compiler-resume/tools/
           if-no-files-found: error
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -353,14 +364,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           STRATALINT_CACHE_WRITES: 'true'
-        run: '"$PUBLISHER" compiler-coordinate-prepare'
+        run: *prepare-resume
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.run_attempt > 1 && steps.staged.outputs.staged_complete != 'true'
         with:
           name: compiler-resume-plan-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/compiler-resume/module-plan.json
-            ${{ runner.temp }}/compiler-resume/compiler-producer/
+          path: *resume-files
           if-no-files-found: error
       - name: Dispatch ready compiler batches
         if: steps.staged.outputs.staged_complete != 'true'
